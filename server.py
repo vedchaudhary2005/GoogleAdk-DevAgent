@@ -11,8 +11,9 @@ import json
 import asyncio
 import logging
 import re
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Mapping
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -66,8 +67,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Enable CORS for local dev & production deployments (Vercel, Render, localhost)
-CORS_ORIGINS = [
+DEV_DEFAULT_CORS_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:8000",
@@ -75,13 +75,141 @@ CORS_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
+
+HOSTED_ENV_MARKERS = (
+    "RENDER",
+    "RENDER_SERVICE_ID",
+    "VERCEL",
+    "RAILWAY_ENVIRONMENT",
+    "FLY_APP_NAME",
+    "DYNO",
+    "K_SERVICE",
+    "AWS_EXECUTION_ENV",
+)
+
+
+def _is_development_cors_mode(env: Mapping[str, str]) -> bool:
+    """
+    Allow local development CORS defaults ONLY when explicitly configured for
+    local development and never when production/hosted indicators are present.
+    """
+    env_candidates = [
+        env.get("APP_ENV", ""),
+        env.get("ENVIRONMENT", ""),
+        env.get("ENV", ""),
+        env.get("FASTAPI_ENV", ""),
+    ]
+    normalized_envs = [val.strip().lower() for val in env_candidates if val and val.strip()]
+
+    if any(val in ("prod", "production", "staging") for val in normalized_envs):
+        return False
+
+    if env.get("COOKIE_SECURE", "").strip().lower() == "true":
+        return False
+
+    if any(env.get(marker, "").strip() for marker in HOSTED_ENV_MARKERS):
+        return False
+
+    return any(val in ("development", "local") for val in normalized_envs)
+
+
+def _is_localhost_hostname(hostname: str) -> bool:
+    return hostname.strip().lower() in ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
+def _validate_cors_origin(origin: str, *, allow_localhost: bool, allow_http: bool) -> Optional[str]:
+    """Validate and normalize a single CORS origin. Rejects wildcards, paths, and unsafe origins."""
+    cleaned = origin.strip().rstrip("/")
+    if not cleaned or "*" in cleaned:
+        return None
+
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if scheme not in allowed_schemes:
+        return None
+
+    if not parsed.netloc or parsed.path or parsed.params or parsed.query or parsed.fragment:
+        return None
+
+    if parsed.username is not None or parsed.password is not None:
+        return None
+
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return None
+
+    if not allow_localhost and _is_localhost_hostname(hostname):
+        return None
+
+    return f"{scheme}://{parsed.netloc.lower()}"
+
+
+def resolve_cors_origins(env: Optional[Mapping[str, str]] = None) -> List[str]:
+    """
+    Resolve explicit CORS allowed origins from environment configuration.
+    Fails securely with an empty allowlist when production origin configuration
+    is missing or invalid.
+    """
+    env_map = env if env is not None else os.environ
+    is_dev = _is_development_cors_mode(env_map)
+
+    raw_origins: List[str] = []
+    for var_name in ("CORS_ALLOWED_ORIGINS", "FRONTEND_ORIGIN"):
+        raw_val = env_map.get(var_name, "")
+        if raw_val:
+            raw_origins.extend(part.strip() for part in raw_val.split(",") if part.strip())
+
+    validated: List[str] = []
+    for candidate in raw_origins:
+        normalized = _validate_cors_origin(
+            candidate,
+            allow_localhost=is_dev,
+            allow_http=is_dev,
+        )
+        if normalized:
+            if normalized not in validated:
+                validated.append(normalized)
+        else:
+            logger.warning("Ignoring invalid or disallowed CORS origin entry in configuration.")
+
+    if validated:
+        return validated
+
+    if is_dev:
+        logger.info("CORS running in explicit local development mode with localhost origins.")
+        return list(DEV_DEFAULT_CORS_ORIGINS)
+
+    logger.error(
+        "CORS_ALLOWED_ORIGINS (or FRONTEND_ORIGIN) is missing or contains no valid HTTPS origins; "
+        "failing securely with an empty CORS allowlist."
+    )
+    return []
+
+
+def get_cors_middleware_options(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Build strict CORSMiddleware options without wildcards or permissive regexes."""
+    return {
+        "allow_origins": resolve_cors_origins(env),
+        "allow_origin_regex": None,
+        "allow_credentials": True,
+        "allow_methods": ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        "allow_headers": [
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Origin",
+            "X-Requested-With",
+            "Cache-Control",
+            "Last-Event-ID",
+        ],
+    }
+
+
+CORS_ORIGINS = resolve_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_origin_regex=r"^https?://.*",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    **get_cors_middleware_options(),
 )
 
 SESSION_COOKIE_NAME = auth_manager.SESSION_COOKIE_NAME

@@ -98,6 +98,3 @@ workspace/
 # Static files
 static/
 
-# Test files
-verify_auth_tests.py
-verify_all_tests.py

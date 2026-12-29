@@ -87,25 +87,6 @@ class AuthManager:
         if not token_str or not isinstance(token_str, str):
             return None
 
-        # Allow test tokens for automated test suite verification if enabled
-        if os.getenv("ALLOW_TEST_TOKENS", "true").lower() in ("1", "true") and token_str.startswith("test_google_token:"):
-            try:
-                parts = token_str.split(":")
-                sub_id = parts[1] if len(parts) > 1 else "test_sub_123"
-                email = parts[2] if len(parts) > 2 else f"user_{sub_id}@example.com"
-                name = parts[3] if len(parts) > 3 else "Test User"
-                picture = parts[4] if len(parts) > 4 else "https://lh3.googleusercontent.com/a/test"
-                return {
-                    "sub": sub_id,
-                    "email": email,
-                    "name": name,
-                    "picture": picture,
-                    "iss": "https://accounts.google.com"
-                }
-            except Exception as e:
-                logger.warning(f"Failed to parse test token: {e}")
-                return None
-
         client_id = self.client_id or os.getenv("GOOGLE_CLIENT_ID", "")
         if not client_id:
             logger.error("GOOGLE_CLIENT_ID is not configured in environment.")
@@ -122,6 +103,15 @@ class AuthManager:
             if iss not in ["accounts.google.com", "https://accounts.google.com"]:
                 logger.warning(f"Invalid Google ID token issuer: {iss}")
                 return None
+
+            # Verify subject identifier and email verification if present
+            if not str(id_info.get("sub", "")).strip():
+                logger.warning("Google ID token missing subject identifier.")
+                return None
+            if id_info.get("email_verified") is False:
+                logger.warning("Google ID token email is not verified.")
+                return None
+
             return id_info
         except Exception as e:
             logger.warning(f"Failed to verify Google ID token: {e}")
@@ -332,6 +322,64 @@ class AuthManager:
 
         return success
 
+    def revoke_user_sessions(self, user_id: str, reason: str = "security_revocation") -> int:
+        """
+        Safely revoke all active sessions for a single user by setting revoked=True.
+        Does not delete user accounts, conversations, or memories.
+        """
+        if not user_id:
+            return 0
+
+        now = datetime.now(timezone.utc).isoformat()
+        revoked_count = 0
+        uid = str(user_id)
+
+        if self.sessions_col is not None:
+            try:
+                res = self.sessions_col.update_many(
+                    {"user_id": uid, "revoked": {"$ne": True}},
+                    {"$set": {"revoked": True, "revoked_at": now, "revocation_reason": reason}}
+                )
+                revoked_count += res.modified_count
+            except Exception as e:
+                logger.error(f"Error revoking user sessions: {e}")
+
+        for session_doc in self._mem_sessions.values():
+            if session_doc.get("user_id") == uid and not session_doc.get("revoked", False):
+                session_doc["revoked"] = True
+                session_doc["revoked_at"] = now
+                session_doc["revocation_reason"] = reason
+                revoked_count += 1
+
+        return revoked_count
+
+    def revoke_all_sessions(self, reason: str = "security_rotation") -> int:
+        """
+        Safely revoke all active sessions across all users by setting revoked=True.
+        Preserves users, conversations, messages, and personal memories.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        revoked_count = 0
+
+        if self.sessions_col is not None:
+            try:
+                res = self.sessions_col.update_many(
+                    {"revoked": {"$ne": True}},
+                    {"$set": {"revoked": True, "revoked_at": now, "revocation_reason": reason}}
+                )
+                revoked_count += res.modified_count
+            except Exception as e:
+                logger.error(f"Error revoking all sessions: {e}")
+
+        for session_doc in self._mem_sessions.values():
+            if not session_doc.get("revoked", False):
+                session_doc["revoked"] = True
+                session_doc["revoked_at"] = now
+                session_doc["revocation_reason"] = reason
+                revoked_count += 1
+
+        return revoked_count
+
     def _format_user_doc(self, doc: Dict[str, Any]) -> Dict[str, Any]:
         """Format user document for safe API serialization."""
         if not doc:
@@ -352,3 +400,29 @@ class AuthManager:
 
 # Singleton instance for application use
 auth_manager = AuthManager()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="DevAgent AuthManager maintenance utilities")
+    parser.add_argument(
+        "--revoke-all-sessions",
+        action="store_true",
+        help="Revoke all active sessions in MongoDB (sets revoked=True without deleting users or chats)"
+    )
+    parser.add_argument(
+        "--reason",
+        default="manual_security_revocation",
+        help="Audit reason recorded on revoked sessions"
+    )
+    args = parser.parse_args()
+
+    if args.revoke_all_sessions:
+        if not memory_manager.memory_manager.is_connected:
+            print("MongoDB is not connected. Cannot revoke production sessions.")
+            raise SystemExit(1)
+        count = auth_manager.revoke_all_sessions(reason=args.reason)
+        print(f"Revoked {count} active session(s) in MongoDB. Users, conversations, and memories were preserved.")
+    else:
+        parser.print_help()
