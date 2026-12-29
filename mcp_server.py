@@ -27,6 +27,48 @@ WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def is_python_execution_enabled() -> bool:
+    """
+    Determine whether local Python execution is explicitly opted in for isolated
+    local development. Disabled by default and blocked in production or hosted
+    environments because subprocess execution on the app server is not a sandbox.
+    """
+    if os.getenv("ENABLE_LOCAL_PYTHON_EXECUTION", "").strip().lower() != "true":
+        return False
+
+    env_candidates = [
+        os.getenv("APP_ENV", ""),
+        os.getenv("ENVIRONMENT", ""),
+        os.getenv("ENV", ""),
+        os.getenv("FASTAPI_ENV", ""),
+    ]
+    normalized_envs = [val.strip().lower() for val in env_candidates if val.strip()]
+
+    # Never enable in production or staging under any circumstance
+    if any(val in ("prod", "production", "staging") for val in normalized_envs):
+        return False
+
+    # Never enable when production cookie security or hosted runtime indicators exist
+    if os.getenv("COOKIE_SECURE", "").strip().lower() == "true":
+        return False
+
+    hosted_markers = (
+        "RENDER",
+        "RENDER_SERVICE_ID",
+        "VERCEL",
+        "RAILWAY_ENVIRONMENT",
+        "FLY_APP_NAME",
+        "DYNO",
+        "K_SERVICE",
+        "AWS_EXECUTION_ENV",
+    )
+    if any(os.getenv(marker, "").strip() for marker in hosted_markers):
+        return False
+
+    # Require explicit local/development environment declaration
+    return any(val in ("development", "local") for val in normalized_envs)
+
+
 # 2. SECURITY: SAFE FILE PATH
 
 def get_safe_path(filename: str) -> Path:
@@ -108,7 +150,7 @@ TOOLS = [
         name="run_python_file",
         description=(
             "Executes a Python file from the project workspace. "
-            "Use only for testing generated project files."
+            "Disabled by default in public and production deployments until an isolated sandbox is configured."
         ),
         inputSchema={
             "type": "object",
@@ -226,6 +268,21 @@ async def call_tool(
 
         # TOOL 4: RUN PYTHON FILE
         elif name == "run_python_file":
+            if not is_python_execution_enabled():
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=(
+                                "Python execution is disabled for security reasons. "
+                                "Server-side execution of generated code is disabled by default "
+                                "until a dedicated isolated execution sandbox is configured."
+                            )
+                        )
+                    ],
+                    is_error=True
+                )
+
             filename = arguments.get("filename")
             if not isinstance(filename, str) or not filename.strip():
                 raise ValueError("filename must be a non-empty string.")
